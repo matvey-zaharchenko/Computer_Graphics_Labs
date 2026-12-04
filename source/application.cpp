@@ -25,6 +25,7 @@ constexpr float cone_half_height = cone_height * 0.5f;
 constexpr float pi = 3.14159265358979323846f;
 constexpr float degrees_to_radians = pi / 180.0f;
 constexpr float tau = 2.0f * pi;
+constexpr uint32_t max_light_capacity = 32;
 
 struct Vec3 {
 	float x;
@@ -50,12 +51,39 @@ struct Vertex {
 	float color[3];
 };
 
-struct PushConstants {
-	alignas(16) std::array<float, 16> mvp{};
-	struct {
-		alignas(16) std::array<float, 4> column[3]{};
-	} normal{};
-	alignas(16) std::array<float, 4> tint{1.0f, 1.0f, 1.0f, 1.0f};
+struct GpuSceneData {
+	alignas(16) std::array<float, 16> view_projection{};
+	alignas(16) std::array<float, 4> camera_position{};
+	alignas(16) std::array<float, 4> ambient_color_intensity{};
+	alignas(16) std::array<float, 4> directional_direction{};
+	alignas(16) std::array<float, 4> directional_color_intensity{};
+	alignas(16) std::array<uint32_t, 4> light_counts{};
+};
+
+struct GpuModelData {
+	alignas(16) std::array<float, 16> model{};
+	alignas(16) std::array<float, 16> normal_matrix{};
+	alignas(16) std::array<float, 4> albedo{};
+	alignas(16) std::array<float, 4> specular_color{};
+	alignas(16) std::array<float, 4> material_parameters{};
+};
+
+struct GpuPointLight {
+	alignas(16) std::array<float, 4> position_intensity{};
+	alignas(16) std::array<float, 4> color{};
+};
+
+struct GpuSpotLight {
+	alignas(16) std::array<float, 4> position_intensity{};
+	alignas(16) std::array<float, 4> direction_inner_cos{};
+	alignas(16) std::array<float, 4> color_outer_cos{};
+};
+
+struct HostMappedBuffer {
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	void* mapped = nullptr;
+	VkDeviceSize size = 0;
 };
 
 struct AnimationPose {
@@ -64,7 +92,10 @@ struct AnimationPose {
 };
 
 static_assert(sizeof(Vertex) == sizeof(float) * 9);
-static_assert(sizeof(PushConstants) <= 128);
+static_assert(sizeof(GpuSceneData) == 144);
+static_assert(sizeof(GpuModelData) == 176);
+static_assert(sizeof(GpuPointLight) == 32);
+static_assert(sizeof(GpuSpotLight) == 48);
 
 LabSettings settings;
 
@@ -73,6 +104,17 @@ VmaAllocation cone_vertex_allocation = VK_NULL_HANDLE;
 VkPipelineLayout cone_pipeline_layout = VK_NULL_HANDLE;
 VkPipeline cone_pipeline = VK_NULL_HANDLE;
 uint32_t cone_vertex_count = 0;
+
+HostMappedBuffer scene_buffer;
+HostMappedBuffer model_buffer;
+HostMappedBuffer point_light_buffer;
+HostMappedBuffer spot_light_buffer;
+
+VkDescriptorSetLayout scene_descriptor_set_layout = VK_NULL_HANDLE;
+VkDescriptorSetLayout model_descriptor_set_layout = VK_NULL_HANDLE;
+VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
+VkDescriptorSet model_descriptor_set = VK_NULL_HANDLE;
 
 double previous_update_time = 0.0;
 bool update_clock_initialized = false;
@@ -385,6 +427,249 @@ bool createConeVertexBuffer() {
 	return true;
 }
 
+void destroyHostMappedBuffer(HostMappedBuffer& buffer) {
+	if (buffer.buffer != VK_NULL_HANDLE) {
+		vmaDestroyBuffer(graphics::internal::context.allocator,
+						 buffer.buffer, buffer.allocation);
+	}
+	buffer = HostMappedBuffer{};
+}
+
+bool createHostMappedBuffer(HostMappedBuffer& buffer, VkDeviceSize size,
+							VkBufferUsageFlags usage, const char* name) {
+	VkBufferCreateInfo buffer_info{};
+	buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buffer_info.size = size;
+	buffer_info.usage = usage;
+	buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	VmaAllocationCreateInfo allocation_info{};
+	allocation_info.usage = VMA_MEMORY_USAGE_AUTO;
+	allocation_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+	                        | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+
+	VmaAllocationInfo actual_allocation_info{};
+	if (vmaCreateBuffer(graphics::internal::context.allocator, &buffer_info,
+						&allocation_info, &buffer.buffer, &buffer.allocation,
+						&actual_allocation_info)
+		!= VK_SUCCESS) {
+		std::cerr << "Failed to create " << name << " buffer\n";
+		return false;
+	}
+
+	buffer.mapped = actual_allocation_info.pMappedData;
+	buffer.size = size;
+	return true;
+}
+
+bool writeHostMappedBuffer(HostMappedBuffer& buffer, const void* data,
+						   VkDeviceSize size) {
+	if (buffer.mapped == nullptr || size > buffer.size) {
+		std::cerr << "Attempted to write an invalid host-mapped buffer\n";
+		return false;
+	}
+
+	std::memcpy(buffer.mapped, data, size);
+	if (vmaFlushAllocation(graphics::internal::context.allocator,
+						   buffer.allocation, 0, size)
+		!= VK_SUCCESS) {
+		std::cerr << "Failed to flush host-mapped buffer\n";
+		return false;
+	}
+	return true;
+}
+
+void destroyDescriptorResources() {
+	auto& context = graphics::internal::context;
+	if (descriptor_pool != VK_NULL_HANDLE) {
+		vkDestroyDescriptorPool(context.device, descriptor_pool, nullptr);
+		descriptor_pool = VK_NULL_HANDLE;
+		scene_descriptor_set = VK_NULL_HANDLE;
+		model_descriptor_set = VK_NULL_HANDLE;
+	}
+	if (scene_descriptor_set_layout != VK_NULL_HANDLE) {
+		vkDestroyDescriptorSetLayout(context.device,
+									 scene_descriptor_set_layout, nullptr);
+		scene_descriptor_set_layout = VK_NULL_HANDLE;
+	}
+	if (model_descriptor_set_layout != VK_NULL_HANDLE) {
+		vkDestroyDescriptorSetLayout(context.device,
+									 model_descriptor_set_layout, nullptr);
+		model_descriptor_set_layout = VK_NULL_HANDLE;
+	}
+
+	destroyHostMappedBuffer(scene_buffer);
+	destroyHostMappedBuffer(model_buffer);
+	destroyHostMappedBuffer(point_light_buffer);
+	destroyHostMappedBuffer(spot_light_buffer);
+}
+
+bool createDescriptorResources() {
+	auto& context = graphics::internal::context;
+
+	if (!createHostMappedBuffer(scene_buffer, sizeof(GpuSceneData),
+								VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+								"scene uniform"))
+		return false;
+	if (!createHostMappedBuffer(model_buffer, sizeof(GpuModelData),
+								VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+								"model uniform"))
+		return false;
+	if (!createHostMappedBuffer(
+			point_light_buffer,
+			sizeof(GpuPointLight) * max_light_capacity,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			"point-light storage"))
+		return false;
+	if (!createHostMappedBuffer(
+			spot_light_buffer,
+			sizeof(GpuSpotLight) * max_light_capacity,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+			"spot-light storage"))
+		return false;
+
+	const VkDescriptorSetLayoutBinding scene_bindings[] = {
+		{
+			.binding = 0,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 2,
+			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+	};
+	VkDescriptorSetLayoutCreateInfo scene_layout_info{};
+	scene_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	scene_layout_info.bindingCount = static_cast<uint32_t>(std::size(scene_bindings));
+	scene_layout_info.pBindings = scene_bindings;
+	if (vkCreateDescriptorSetLayout(context.device, &scene_layout_info, nullptr,
+									&scene_descriptor_set_layout)
+		!= VK_SUCCESS) {
+		std::cerr << "Failed to create scene descriptor set layout\n";
+		destroyDescriptorResources();
+		return false;
+	}
+
+	const VkDescriptorSetLayoutBinding model_binding = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	};
+	VkDescriptorSetLayoutCreateInfo model_layout_info{};
+	model_layout_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	model_layout_info.bindingCount = 1;
+	model_layout_info.pBindings = &model_binding;
+	if (vkCreateDescriptorSetLayout(context.device, &model_layout_info, nullptr,
+									&model_descriptor_set_layout)
+		!= VK_SUCCESS) {
+		std::cerr << "Failed to create model descriptor set layout\n";
+		destroyDescriptorResources();
+		return false;
+	}
+
+	const VkDescriptorPoolSize pool_sizes[] = {
+		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+		{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
+	};
+	VkDescriptorPoolCreateInfo pool_info{};
+	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool_info.maxSets = 2;
+	pool_info.poolSizeCount = static_cast<uint32_t>(std::size(pool_sizes));
+	pool_info.pPoolSizes = pool_sizes;
+	if (vkCreateDescriptorPool(context.device, &pool_info, nullptr,
+							   &descriptor_pool)
+		!= VK_SUCCESS) {
+		std::cerr << "Failed to create descriptor pool\n";
+		destroyDescriptorResources();
+		return false;
+	}
+
+	const VkDescriptorSetLayout set_layouts[] = {
+		scene_descriptor_set_layout,
+		model_descriptor_set_layout,
+	};
+	VkDescriptorSetAllocateInfo allocate_info{};
+	allocate_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocate_info.descriptorPool = descriptor_pool;
+	allocate_info.descriptorSetCount = 2;
+	allocate_info.pSetLayouts = set_layouts;
+	VkDescriptorSet allocated_sets[2]{};
+	if (vkAllocateDescriptorSets(context.device, &allocate_info, allocated_sets)
+		!= VK_SUCCESS) {
+		std::cerr << "Failed to allocate scene and model descriptor sets\n";
+		destroyDescriptorResources();
+		return false;
+	}
+	scene_descriptor_set = allocated_sets[0];
+	model_descriptor_set = allocated_sets[1];
+
+	const VkDescriptorBufferInfo scene_info = {
+		.buffer = scene_buffer.buffer,
+		.offset = 0,
+		.range = sizeof(GpuSceneData),
+	};
+	const VkDescriptorBufferInfo model_info = {
+		.buffer = model_buffer.buffer,
+		.offset = 0,
+		.range = sizeof(GpuModelData),
+	};
+	const VkDescriptorBufferInfo point_info = {
+		.buffer = point_light_buffer.buffer,
+		.offset = 0,
+		.range = point_light_buffer.size,
+	};
+	const VkDescriptorBufferInfo spot_info = {
+		.buffer = spot_light_buffer.buffer,
+		.offset = 0,
+		.range = spot_light_buffer.size,
+	};
+
+	VkWriteDescriptorSet writes[4]{};
+	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[0].dstSet = scene_descriptor_set;
+	writes[0].dstBinding = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	writes[0].pBufferInfo = &scene_info;
+
+	writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[1].dstSet = scene_descriptor_set;
+	writes[1].dstBinding = 1;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[1].pBufferInfo = &point_info;
+
+	writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[2].dstSet = scene_descriptor_set;
+	writes[2].dstBinding = 2;
+	writes[2].descriptorCount = 1;
+	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[2].pBufferInfo = &spot_info;
+
+	writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[3].dstSet = model_descriptor_set;
+	writes[3].dstBinding = 0;
+	writes[3].descriptorCount = 1;
+	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	writes[3].pBufferInfo = &model_info;
+
+	vkUpdateDescriptorSets(context.device,
+						   static_cast<uint32_t>(std::size(writes)),
+						   writes, 0, nullptr);
+	return true;
+}
+
 std::vector<char> readShaderFile(const std::string& file_name) {
 	std::vector<std::string> candidates = {
 		"shaders/" + file_name,
@@ -459,16 +744,16 @@ bool createConePipeline() {
 		return false;
 	}
 
-	VkPushConstantRange push_constant_range{};
-	push_constant_range.stageFlags =
-		VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-	push_constant_range.offset = 0;
-	push_constant_range.size = sizeof(PushConstants);
+	const VkDescriptorSetLayout descriptor_set_layouts[] = {
+		scene_descriptor_set_layout,
+		model_descriptor_set_layout,
+	};
 
 	VkPipelineLayoutCreateInfo layout_info{};
 	layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	layout_info.pushConstantRangeCount = 1;
-	layout_info.pPushConstantRanges = &push_constant_range;
+	layout_info.setLayoutCount =
+		static_cast<uint32_t>(std::size(descriptor_set_layouts));
+	layout_info.pSetLayouts = descriptor_set_layouts;
 
 	VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 	if (vkCreatePipelineLayout(context.device, &layout_info, nullptr,
@@ -650,6 +935,160 @@ void copyMatrix(const Mat4& source, std::array<float, 16>& destination) {
 	destination = source.values;
 }
 
+Vec3 cameraForwardDirection() {
+	const float yaw = settings.camera_yaw_degrees * degrees_to_radians;
+	const float pitch =
+		std::clamp(settings.camera_pitch_degrees, -89.0f, 89.0f)
+		* degrees_to_radians;
+	return normalize({
+		std::cos(pitch) * std::cos(yaw),
+		std::sin(pitch),
+		std::cos(pitch) * std::sin(yaw),
+	});
+}
+
+void updateSceneBuffer(const Mat4& view_projection) {
+	GpuSceneData data;
+	copyMatrix(view_projection, data.view_projection);
+	data.camera_position = {
+		settings.camera_position[0],
+		settings.camera_position[1],
+		settings.camera_position[2],
+		1.0f,
+	};
+	data.ambient_color_intensity = {
+		settings.ambient_color[0],
+		settings.ambient_color[1],
+		settings.ambient_color[2],
+		settings.ambient_intensity,
+	};
+	data.directional_direction = {
+		settings.directional_direction[0],
+		settings.directional_direction[1],
+		settings.directional_direction[2],
+		0.0f,
+	};
+	data.directional_color_intensity = {
+		settings.directional_color[0],
+		settings.directional_color[1],
+		settings.directional_color[2],
+		settings.directional_intensity,
+	};
+	data.light_counts = {
+		std::min(static_cast<uint32_t>(settings.point_lights.size()),
+				 max_light_capacity),
+		std::min(static_cast<uint32_t>(settings.spot_lights.size()),
+				 max_light_capacity),
+		0,
+		0,
+	};
+
+	if (!writeHostMappedBuffer(scene_buffer, &data, sizeof(data))) {
+		std::cerr << "Failed to upload scene data\n";
+	}
+}
+
+void updateModelBuffer(const Mat4& model, const Mat4& normal_matrix) {
+	GpuModelData data;
+	copyMatrix(model, data.model);
+	copyMatrix(normal_matrix, data.normal_matrix);
+	data.albedo = {
+		settings.material_albedo[0],
+		settings.material_albedo[1],
+		settings.material_albedo[2],
+		1.0f,
+	};
+	data.specular_color = {
+		settings.material_specular[0],
+		settings.material_specular[1],
+		settings.material_specular[2],
+		1.0f,
+	};
+	data.material_parameters = {
+		std::max(settings.material_shininess, 1.0f),
+		0.0f,
+		0.0f,
+		0.0f,
+	};
+
+	if (!writeHostMappedBuffer(model_buffer, &data, sizeof(data))) {
+		std::cerr << "Failed to upload model data\n";
+	}
+}
+
+void updateLightBuffers() {
+	const uint32_t point_count =
+		std::min(static_cast<uint32_t>(settings.point_lights.size()),
+				 max_light_capacity);
+	const uint32_t spot_count =
+		std::min(static_cast<uint32_t>(settings.spot_lights.size()),
+				 max_light_capacity);
+
+	std::array<GpuPointLight, max_light_capacity> point_data{};
+	for (uint32_t i = 0; i < point_count; ++i) {
+		const PointLightSettings& source = settings.point_lights[i];
+		point_data[i].position_intensity = {
+			source.position[0],
+			source.position[1],
+			source.position[2],
+			source.intensity,
+		};
+		point_data[i].color = {
+			source.color[0],
+			source.color[1],
+			source.color[2],
+			1.0f,
+		};
+	}
+
+	std::array<GpuSpotLight, max_light_capacity> spot_data{};
+	for (uint32_t i = 0; i < spot_count; ++i) {
+		const SpotLightSettings& source = settings.spot_lights[i];
+		const Vec3 direction = normalize({
+			source.direction[0],
+			source.direction[1],
+			source.direction[2],
+		});
+		const float inner_degrees =
+			std::clamp(source.inner_angle_degrees, 0.0f, 88.0f);
+		float outer_degrees =
+			std::clamp(source.outer_angle_degrees, 0.1f, 89.0f);
+		if (outer_degrees <= inner_degrees) {
+			outer_degrees = std::min(inner_degrees + 0.1f, 89.0f);
+		}
+
+		spot_data[i].position_intensity = {
+			source.position[0],
+			source.position[1],
+			source.position[2],
+			source.intensity,
+		};
+		spot_data[i].direction_inner_cos = {
+			direction.x,
+			direction.y,
+			direction.z,
+			std::cos(inner_degrees * degrees_to_radians),
+		};
+		spot_data[i].color_outer_cos = {
+			source.color[0],
+			source.color[1],
+			source.color[2],
+			std::cos(outer_degrees * degrees_to_radians),
+		};
+	}
+
+	if (point_count > 0 &&
+		!writeHostMappedBuffer(point_light_buffer, point_data.data(),
+							   sizeof(GpuPointLight) * point_count)) {
+		std::cerr << "Failed to upload point-light storage buffer\n";
+	}
+	if (spot_count > 0 &&
+		!writeHostMappedBuffer(spot_light_buffer, spot_data.data(),
+							   sizeof(GpuSpotLight) * spot_count)) {
+		std::cerr << "Failed to upload spot-light storage buffer\n";
+	}
+}
+
 void drawCone(const graphics::internal::FrameData& fd) {
 	auto& context = graphics::internal::context;
 
@@ -676,9 +1115,15 @@ void drawCone(const graphics::internal::FrameData& fd) {
 		translationMatrix(base_position + animation.offset),
 		multiply(model_rotation, scaleMatrix(model_scale)));
 
+	const Vec3 camera_position = {
+		settings.camera_position[0],
+		settings.camera_position[1],
+		settings.camera_position[2],
+	};
+	const Vec3 camera_forward = cameraForwardDirection();
 	const Mat4 view = lookAt(
-		{0.0f, 1.4f, 7.0f},
-		{0.0f, 0.0f, 0.0f},
+		camera_position,
+		camera_position + camera_forward,
 		{0.0f, 1.0f, 0.0f});
 
 	const float aspect = static_cast<float>(context.swapchain_extent.width)
@@ -692,9 +1137,6 @@ void drawCone(const graphics::internal::FrameData& fd) {
 			: orthographicMatrix(settings.orthographic_height, aspect,
 								near_plane, far_plane);
 
-	PushConstants push_constants;
-	copyMatrix(multiply(projection, multiply(view, model)), push_constants.mvp);
-
 	const Mat4 normal_matrix = multiply(
 		model_rotation,
 		scaleMatrix({
@@ -703,20 +1145,9 @@ void drawCone(const graphics::internal::FrameData& fd) {
 			1.0f / model_scale.z,
 		}));
 
-	for (size_t column = 0; column < 3; ++column) {
-		push_constants.normal.column[column][0] =
-			normal_matrix(0, static_cast<int>(column));
-		push_constants.normal.column[column][1] =
-			normal_matrix(1, static_cast<int>(column));
-		push_constants.normal.column[column][2] =
-			normal_matrix(2, static_cast<int>(column));
-	}
-	push_constants.tint = {
-		settings.model_tint[0],
-		settings.model_tint[1],
-		settings.model_tint[2],
-		1.0f,
-	};
+	updateSceneBuffer(multiply(projection, view));
+	updateModelBuffer(model, normal_matrix);
+	updateLightBuffers();
 
 	const VkViewport viewport = {
 		.x = 0.0f,
@@ -735,93 +1166,202 @@ void drawCone(const graphics::internal::FrameData& fd) {
 	vkCmdSetScissor(fd.command_buffer, 0, 1, &scissor);
 	vkCmdBindPipeline(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, cone_pipeline);
 
+	const VkDescriptorSet descriptor_sets[] = {
+		scene_descriptor_set,
+		model_descriptor_set,
+	};
+	vkCmdBindDescriptorSets(fd.command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+							cone_pipeline_layout, 0,
+							static_cast<uint32_t>(std::size(descriptor_sets)),
+							descriptor_sets, 0, nullptr);
+
 	const VkDeviceSize vertex_buffer_offset = 0;
 	vkCmdBindVertexBuffers(fd.command_buffer, 0, 1,
 						   &cone_vertex_buffer, &vertex_buffer_offset);
-	vkCmdPushConstants(fd.command_buffer, cone_pipeline_layout,
-					   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-					   0, sizeof(push_constants), &push_constants);
 	vkCmdDraw(fd.command_buffer, cone_vertex_count, 1, 0, 0);
 }
 
 void drawInterface() {
 	ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_FirstUseEver);
-	ImGui::SetNextWindowSize(ImVec2(390.0f, 660.0f), ImGuiCond_FirstUseEver);
+	ImGui::SetNextWindowSize(ImVec2(430.0f, 700.0f), ImGuiCond_FirstUseEver);
 
-	ImGui::Begin("Cone laboratory - variant 9");
-	ImGui::TextUnformatted("Procedurally generated cone");
+	ImGui::Begin("Cone laboratory - camera and lighting");
+	ImGui::TextUnformatted("Variant 9: procedurally generated cone");
 	ImGui::TextDisabled("%.1f FPS", ImGui::GetIO().Framerate);
 	ImGui::Separator();
 
-	int projection_mode = static_cast<int>(settings.projection);
-	if (ImGui::Combo("Projection", &projection_mode,
-					 "Perspective\0Orthographic\0")) {
-		settings.projection = static_cast<ProjectionMode>(projection_mode);
+	if (ImGui::CollapsingHeader("Camera and projection",
+								ImGuiTreeNodeFlags_DefaultOpen)) {
+		int projection_mode = static_cast<int>(settings.projection);
+		if (ImGui::Combo("Projection", &projection_mode,
+						 "Perspective\0Orthographic\0")) {
+			settings.projection = static_cast<ProjectionMode>(projection_mode);
+		}
+
+		if (settings.projection == ProjectionMode::Perspective) {
+			ImGui::SliderFloat("Vertical FOV", &settings.perspective_fov_degrees,
+							   20.0f, 100.0f, "%.1f deg");
+		} else {
+			ImGui::SliderFloat("Orthographic height", &settings.orthographic_height,
+							   2.0f, 18.0f, "%.2f units");
+		}
+		ImGui::DragFloat3("Camera position", settings.camera_position,
+						  0.02f, -20.0f, 20.0f, "%.2f");
+		ImGui::SliderFloat("Camera yaw", &settings.camera_yaw_degrees,
+						   -180.0f, 180.0f, "%.1f deg");
+		ImGui::SliderFloat("Camera pitch", &settings.camera_pitch_degrees,
+						   -89.0f, 89.0f, "%.1f deg");
+		ImGui::DragFloat("Near plane", &settings.near_plane,
+						 0.01f, 0.01f, 10.0f, "%.2f");
+		ImGui::DragFloat("Far plane", &settings.far_plane,
+						 0.5f, 10.0f, 200.0f, "%.1f");
+		if (ImGui::Button("Look at origin")) {
+			const Vec3 direction = normalize({
+				-settings.camera_position[0],
+				-settings.camera_position[1],
+				-settings.camera_position[2],
+			});
+			settings.camera_yaw_degrees =
+				std::atan2(direction.z, direction.x) / degrees_to_radians;
+			settings.camera_pitch_degrees =
+				std::asin(std::clamp(direction.y, -1.0f, 1.0f))
+				/ degrees_to_radians;
+		}
 	}
 
-	if (settings.projection == ProjectionMode::Perspective) {
-		ImGui::SliderFloat("Vertical FOV", &settings.perspective_fov_degrees,
-						   20.0f, 100.0f, "%.1f deg");
-	} else {
-		ImGui::SliderFloat("Orthographic height", &settings.orthographic_height,
-						   2.0f, 18.0f, "%.2f units");
-	}
-	ImGui::DragFloat("Near plane", &settings.near_plane,
-					 0.01f, 0.01f, 10.0f, "%.2f");
-	ImGui::DragFloat("Far plane", &settings.far_plane,
-					 0.5f, 10.0f, 200.0f, "%.1f");
-
-	ImGui::SeparatorText("Base transform");
-	ImGui::DragFloat3("Position", settings.position, 0.01f,
-					  -10.0f, 10.0f, "%.2f");
-	ImGui::DragFloat3("Rotation", settings.rotation_degrees, 0.5f,
-					  -180.0f, 180.0f, "%.1f deg");
-	ImGui::DragFloat3("Scale", settings.scale, 0.01f,
-					  0.05f, 5.0f, "%.2f");
-
-	if (ImGui::Button("Reset transform")) {
-		const float position[] = {0.0f, 0.0f, 0.0f};
-		const float rotation[] = {0.0f, 0.0f, 0.0f};
-		const float scale[] = {1.0f, 1.0f, 1.0f};
-		std::copy(std::begin(position), std::end(position), settings.position);
-		std::copy(std::begin(rotation), std::end(rotation), settings.rotation_degrees);
-		std::copy(std::begin(scale), std::end(scale), settings.scale);
+	if (ImGui::CollapsingHeader("Directional and ambient light",
+								ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::ColorEdit3("Directional color", settings.directional_color);
+		ImGui::SliderFloat("Directional intensity",
+						   &settings.directional_intensity,
+						   0.0f, 5.0f, "%.2f");
+		ImGui::DragFloat3("Direction to directional light",
+						  settings.directional_direction,
+						  0.01f, -1.0f, 1.0f, "%.2f");
+		ImGui::ColorEdit3("Ambient color", settings.ambient_color);
+		ImGui::SliderFloat("Ambient intensity", &settings.ambient_intensity,
+						   0.0f, 3.0f, "%.2f");
 	}
 
-	ImGui::SeparatorText("Vertex-color multiplier");
-	ImGui::ColorEdit3("Model color", settings.model_tint);
-	ImGui::SameLine();
-	if (ImGui::Button("Reset color")) {
-		settings.model_tint[0] = 1.0f;
-		settings.model_tint[1] = 1.0f;
-		settings.model_tint[2] = 1.0f;
+	if (ImGui::CollapsingHeader("Blinn-Phong material",
+								ImGuiTreeNodeFlags_DefaultOpen)) {
+		ImGui::ColorEdit3("Albedo", settings.material_albedo);
+		ImGui::ColorEdit3("Specular color", settings.material_specular);
+		ImGui::SliderFloat("Shininess", &settings.material_shininess,
+						   1.0f, 256.0f, "%.1f");
+		ImGui::TextDisabled("Vertex color is multiplied by material albedo.");
 	}
 
-	ImGui::SeparatorText("Complex trajectory");
-	bool playing = settings.animation_playing;
-	if (ImGui::Checkbox("Playing", &playing)) {
-		settings.animation_playing = playing;
-	}
-	ImGui::SameLine();
-	if (ImGui::Button("Restart path")) {
-		settings.animation_time = 0.0;
+	if (ImGui::CollapsingHeader("Point lights (storage buffer)",
+								ImGuiTreeNodeFlags_DefaultOpen)) {
+		if (ImGui::Button("Add point light") &&
+			settings.point_lights.size() < max_light_capacity) {
+			settings.point_lights.push_back(PointLightSettings{});
+		}
+		ImGui::SameLine();
+		ImGui::Text("%zu / %u", settings.point_lights.size(), max_light_capacity);
+
+		for (int i = 0; i < static_cast<int>(settings.point_lights.size()); ++i) {
+			PointLightSettings& light = settings.point_lights[static_cast<size_t>(i)];
+			ImGui::PushID(i);
+			if (ImGui::CollapsingHeader("Point light")) {
+				ImGui::DragFloat3("Position", light.position,
+								  0.02f, -20.0f, 20.0f, "%.2f");
+				ImGui::ColorEdit3("Color", light.color);
+				ImGui::SliderFloat("Intensity", &light.intensity,
+								   0.0f, 100.0f, "%.2f");
+				if (ImGui::Button("Remove point light")) {
+					ImGui::PopID();
+					settings.point_lights.erase(
+						settings.point_lights.begin() + i);
+					--i;
+					continue;
+				}
+			}
+			ImGui::PopID();
+		}
 	}
 
-	ImGui::SliderFloat("Animation speed", &settings.animation_speed,
-					   -2.0f, 4.0f, "%.2fx");
-	ImGui::SliderFloat("Orbit radius", &settings.orbit_radius,
-					   0.0f, 6.0f, "%.2f");
-	ImGui::SliderFloat("Vertical amplitude", &settings.vertical_amplitude,
-					   0.0f, 4.0f, "%.2f");
-	ImGui::SliderFloat("Vertical frequency", &settings.vertical_frequency,
-					   0.25f, 5.0f, "%.2f");
-	ImGui::SliderFloat("Rotation amplitude",
-					   &settings.rotation_amplitude_degrees,
-					   0.0f, 180.0f, "%.1f deg");
-	ImGui::SliderFloat("Spin speed", &settings.spin_speed_degrees,
-					   -180.0f, 180.0f, "%.1f deg/s");
-	ImGui::SliderFloat("Path phase", &settings.path_phase_degrees,
-					   0.0f, 360.0f, "%.1f deg");
+	if (ImGui::CollapsingHeader("Spot lights (storage buffer)",
+								ImGuiTreeNodeFlags_DefaultOpen)) {
+		if (ImGui::Button("Add spot light") &&
+			settings.spot_lights.size() < max_light_capacity) {
+			settings.spot_lights.push_back(SpotLightSettings{});
+		}
+		ImGui::SameLine();
+		ImGui::Text("%zu / %u", settings.spot_lights.size(), max_light_capacity);
+
+		for (int i = 0; i < static_cast<int>(settings.spot_lights.size()); ++i) {
+			SpotLightSettings& light = settings.spot_lights[static_cast<size_t>(i)];
+			ImGui::PushID(i);
+			if (ImGui::CollapsingHeader("Spot light")) {
+				ImGui::DragFloat3("Position", light.position,
+								  0.02f, -20.0f, 20.0f, "%.2f");
+				ImGui::DragFloat3("Direction", light.direction,
+								  0.01f, -1.0f, 1.0f, "%.2f");
+				ImGui::ColorEdit3("Color", light.color);
+				ImGui::SliderFloat("Intensity", &light.intensity,
+								   0.0f, 150.0f, "%.2f");
+				ImGui::SliderFloat("Inner angle", &light.inner_angle_degrees,
+								   0.0f, 88.0f, "%.1f deg");
+				ImGui::SliderFloat("Outer angle", &light.outer_angle_degrees,
+								   0.1f, 89.0f, "%.1f deg");
+				if (light.outer_angle_degrees <= light.inner_angle_degrees) {
+					light.outer_angle_degrees =
+						std::min(light.inner_angle_degrees + 0.5f, 89.0f);
+				}
+				if (ImGui::Button("Remove spot light")) {
+					ImGui::PopID();
+					settings.spot_lights.erase(settings.spot_lights.begin() + i);
+					--i;
+					continue;
+				}
+			}
+			ImGui::PopID();
+		}
+	}
+
+	if (ImGui::CollapsingHeader("Model transform and animation")) {
+		ImGui::DragFloat3("Position##model", settings.position, 0.01f,
+						  -10.0f, 10.0f, "%.2f");
+		ImGui::DragFloat3("Rotation##model", settings.rotation_degrees, 0.5f,
+						  -180.0f, 180.0f, "%.1f deg");
+		ImGui::DragFloat3("Scale##model", settings.scale, 0.01f,
+						  0.05f, 5.0f, "%.2f");
+		if (ImGui::Button("Reset transform")) {
+			const float position[] = {0.0f, 0.0f, 0.0f};
+			const float rotation[] = {0.0f, 0.0f, 0.0f};
+			const float scale[] = {1.0f, 1.0f, 1.0f};
+			std::copy(std::begin(position), std::end(position), settings.position);
+			std::copy(std::begin(rotation), std::end(rotation),
+					  settings.rotation_degrees);
+			std::copy(std::begin(scale), std::end(scale), settings.scale);
+		}
+
+		bool playing = settings.animation_playing;
+		if (ImGui::Checkbox("Playing", &playing)) {
+			settings.animation_playing = playing;
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Restart path")) {
+			settings.animation_time = 0.0;
+		}
+		ImGui::SliderFloat("Animation speed", &settings.animation_speed,
+						   -2.0f, 4.0f, "%.2fx");
+		ImGui::SliderFloat("Orbit radius", &settings.orbit_radius,
+						   0.0f, 6.0f, "%.2f");
+		ImGui::SliderFloat("Vertical amplitude", &settings.vertical_amplitude,
+						   0.0f, 4.0f, "%.2f");
+		ImGui::SliderFloat("Vertical frequency", &settings.vertical_frequency,
+						   0.25f, 5.0f, "%.2f");
+		ImGui::SliderFloat("Rotation amplitude",
+						   &settings.rotation_amplitude_degrees,
+						   0.0f, 180.0f, "%.1f deg");
+		ImGui::SliderFloat("Spin speed", &settings.spin_speed_degrees,
+						   -180.0f, 180.0f, "%.1f deg/s");
+		ImGui::SliderFloat("Path phase", &settings.path_phase_degrees,
+						   0.0f, 360.0f, "%.1f deg");
+	}
 
 	if (ImGui::Button("Reset all controls")) {
 		settings = LabSettings{};
@@ -829,8 +1369,8 @@ void drawInterface() {
 
 	ImGui::Separator();
 	ImGui::TextWrapped(
-		"Vertex colors are generated from each vertex's local position. "
-		"The model color above is multiplied by those colors in the fragment shader.");
+		"Scene set 0: view-projection, camera and light arrays. "
+		"Model set 1: transform, normal matrix and Blinn-Phong material.");
 	ImGui::End();
 }
 
@@ -843,7 +1383,16 @@ bool initialize() {
 	if (!createConeVertexBuffer()) {
 		return false;
 	}
+	if (!createDescriptorResources()) {
+		destroyDescriptorResources();
+		vmaDestroyBuffer(graphics::internal::context.allocator,
+						 cone_vertex_buffer, cone_vertex_allocation);
+		cone_vertex_buffer = VK_NULL_HANDLE;
+		cone_vertex_allocation = VK_NULL_HANDLE;
+		return false;
+	}
 	if (!createConePipeline()) {
+		destroyDescriptorResources();
 		vmaDestroyBuffer(graphics::internal::context.allocator, cone_vertex_buffer, cone_vertex_allocation);
 		cone_vertex_buffer = VK_NULL_HANDLE;
 		cone_vertex_allocation = VK_NULL_HANDLE;
@@ -865,6 +1414,7 @@ void shutdown() {
 		vkDestroyPipelineLayout(context.device, cone_pipeline_layout, nullptr);
 		cone_pipeline_layout = VK_NULL_HANDLE;
 	}
+	destroyDescriptorResources();
 	if (cone_vertex_buffer != VK_NULL_HANDLE) {
 		vmaDestroyBuffer(context.allocator, cone_vertex_buffer, cone_vertex_allocation);
 		cone_vertex_buffer = VK_NULL_HANDLE;
